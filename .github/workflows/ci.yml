@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Cancel superseded runs on the same branch/PR (saves CI minutes).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      # Picks Python from .python-version (3.14).
+      - name: Set up Python
+        run: uv python install
+
+      # --frozen: fail if uv.lock is out of date; --dev: include the dev group.
+      - name: Install dependencies
+        run: uv sync --dev --frozen
+
+      - name: ruff check
+        run: uv run ruff check .
+
+      - name: ruff format --check
+        run: uv run ruff format --check .
+
+  test:
+    name: Tests (pytest + Postgres)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: notae
+          POSTGRES_PASSWORD: notae
+          POSTGRES_DB: notae
+        ports:
+          - 5432:5432
+        # Job steps don't start until the service passes this healthcheck.
+        options: >-
+          --health-cmd "pg_isready -U notae -d notae"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # pydantic-settings reads these from the environment (case-insensitive),
+      # so no .env file is needed in CI.
+      DATABASE_URL: postgresql+asyncpg://notae:notae@localhost:5432/notae
+      JWT_SECRET: ci_test_secret_not_used_for_real_tokens
+      # External HTTP is mocked via respx, so these are dummy values.
+      OPENAI_API_KEY: sk-ci-fake-openai-key
+      ANTHROPIC_API_KEY: sk-ant-ci-fake-anthropic-key
+      ANTHROPIC_VISION_MODEL: claude-sonnet-5-5
+      # Structured logging: keep console format in CI logs for readability.
+      LOG_FORMAT: console
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --dev --frozen
+
+      # The docker/postgres-init.sql used by docker-compose isn't applied to
+      # Actions service containers — create the second DB explicitly here.
+      # conftest.py then drops the `public` schema and runs alembic upgrade.
+      - name: Create test database
+        env:
+          PGPASSWORD: notae
+        run: psql -h localhost -U notae -d notae -c "CREATE DATABASE notae_test;"
+
+      - name: Run tests
+        run: uv run pytest -v
