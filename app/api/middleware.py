@@ -1,7 +1,7 @@
 """
 RequestContextMiddleware — pure ASGI middleware: ставит request_id, кладёт его
-+ device_hash в contextvars и в scope['state'], и пишет одну access-строку
-на HTTP-запрос.
++ device_hash + client_ip в contextvars и в scope['state'], и пишет одну
+access-строку на HTTP-запрос.
 """
 
 import logging
@@ -18,6 +18,39 @@ logger = logging.getLogger("app.access")
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 
 
+def _extract_client_ip(scope: Scope) -> str | None:
+    """Достаёт реальный IP клиента.
+
+    Порядок:
+    1. X-Forwarded-For (первый адрес слева) — нужно, когда API стоит за
+       reverse proxy (nginx, traefik, ALB). Без этого rate limiter видел бы
+       IP прокси для всех юзеров и клал бы всех одной шайкой.
+    2. scope["client"][0] — прямое соединение (dev, тесты).
+
+    SECURITY NOTE: X-Forwarded-For легко подделать, если прокси не настроен
+    strict'о. Deploy ТОЛЬКО за trusted proxy, который сам выставляет X-F-F и
+    затирает значение, присланное клиентом. Иначе rate limit обходится
+    тривиально через X-Forwarded-For: 1.2.3.4.
+    """
+    for name, value in scope.get("headers", []):
+        if name == b"x-forwarded-for":
+            try:
+                xff = value.decode("latin-1")
+            except UnicodeDecodeError:
+                return _fallback_client_ip(scope)
+            first = xff.split(",")[0].strip()
+            if first:
+                return first
+            break
+
+    return _fallback_client_ip(scope)
+
+
+def _fallback_client_ip(scope: Scope) -> str | None:
+    client = scope.get("client")
+    return client[0] if client else None
+
+
 class RequestContextMiddleware:
     """
     Pure ASGI middleware.
@@ -31,6 +64,10 @@ class RequestContextMiddleware:
        exception handler'ом (видимо, из-за внутренних task group'ов в
        FastAPI router/dependency resolution). scope — один dict на весь
        request/response cycle, гарантированно доступен в handler.
+
+    Client IP кладётся в scope["state"]["client_ip"] — оттуда его читает
+    rate_limit dependency. Одна точка истины: логика выбора (X-F-F vs
+    scope.client) живёт здесь и нигде больше.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -54,6 +91,8 @@ class RequestContextMiddleware:
         else:
             request_id = str(uuid.uuid4())
 
+        client_ip = _extract_client_ip(scope)
+
         # Основной путь — ContextVar (для logger/clients).
         rid_token = request_id_var.set(request_id)
         dh_token = device_hash_var.set(None)
@@ -64,6 +103,7 @@ class RequestContextMiddleware:
         # FastAPI создаёт Request.state из него.
         state = scope.setdefault("state", {})
         state["request_id"] = request_id
+        state["client_ip"] = client_ip
 
         start = time.perf_counter()
         status_code = 500
@@ -94,9 +134,6 @@ class RequestContextMiddleware:
         finally:
             duration_ms = round((time.perf_counter() - start) * 1000, 2)
 
-            client = scope.get("client")
-            client_ip = client[0] if client else None
-
             user_agent = None
             for name, value in scope.get("headers", []):
                 if name == b"user-agent":
@@ -111,7 +148,6 @@ class RequestContextMiddleware:
                 "path": scope.get("path"),
                 "status": status_code,
                 "duration_ms": duration_ms,
-                # TODO: за прокси — честный IP из X-Forwarded-For.
                 "client_ip": client_ip,
                 "user_agent": user_agent,
             }

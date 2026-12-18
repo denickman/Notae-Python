@@ -1,7 +1,13 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import JWTData, get_quota_service, get_user_service, verify_jwt
+from app.api.deps import (
+    JWTData,
+    get_quota_service,
+    get_user_service,
+    rate_limit,
+    verify_jwt,
+)
 from app.db.session import get_session
 from app.schemas.usage import QuotaPair, UsageOut
 from app.services.quota import QuotaService
@@ -9,8 +15,12 @@ from app.services.user import UserService
 
 router = APIRouter(prefix="/v1/usage", tags=["usage"])
 
+# 60/min/device — read-only endpoint, iOS-клиент может дёргать его при
+# каждом открытии экрана; лимит щедрее, чем на write-endpoints.
+_usage_rl = rate_limit("usage", limit=60, window_seconds=60, scope="device")
 
-@router.get("", response_model=UsageOut)
+
+@router.get("", response_model=UsageOut, dependencies=[Depends(_usage_rl)])
 async def read_usage(
     session: AsyncSession = Depends(get_session),
     jwt_data: JWTData = Depends(verify_jwt),

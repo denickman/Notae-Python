@@ -1,15 +1,17 @@
 import asyncio
 from collections.abc import AsyncGenerator
 
+import fakeredis.aioredis
 import httpx
 import pytest
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
+from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from alembic import command
-from app.api.deps import get_http_client
+from app.api.deps import get_http_client, get_redis
 from app.core.config import get_settings
 from app.db.session import get_session
 from app.main import app
@@ -92,12 +94,32 @@ async def http_client() -> AsyncGenerator[httpx.AsyncClient]:
 
 
 @pytest.fixture
+async def fake_redis() -> AsyncGenerator[Redis]:
+    """
+    In-process Redis emulator для тестов.
+
+    fakeredis эмулирует Redis API в чистом Python — не нужно поднимать
+    docker compose up redis перед pytest. Function scope → каждый тест
+    стартует с пустым Redis, счётчики rate limiter'а не текут между тестами.
+
+    decode_responses=True — то же, что в lifespan: работаем со строками.
+    """
+    client = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    try:
+        yield client
+    finally:
+        await client.aclose()
+
+
+@pytest.fixture
 async def client(
     db_session: AsyncSession,
     http_client: httpx.AsyncClient,
+    fake_redis: Redis,
 ) -> AsyncGenerator[AsyncClient]:
     app.dependency_overrides[get_session] = lambda: db_session
     app.dependency_overrides[get_http_client] = lambda: http_client
+    app.dependency_overrides[get_redis] = lambda: fake_redis
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         yield ac
     app.dependency_overrides.clear()

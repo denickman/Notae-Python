@@ -4,7 +4,7 @@ import jwt
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_user_service
+from app.api.deps import get_user_service, rate_limit
 from app.core.config import Settings, get_settings
 from app.core.errors import Unauthenticated
 from app.core.logging import device_hash_var
@@ -13,6 +13,15 @@ from app.schemas.auth import AnonymousIn, RefreshIn, TokenPair
 from app.services.user import UserService
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
+
+# Rate limits — объявляем на уровне модуля, иначе FastAPI будет пересоздавать
+# dependency каждый вызов и ломать свой же кэш.
+#
+# /anonymous:   10/min/IP — защита от массового создания аккаунтов с одного IP.
+# /refresh:     30/min/IP — defence-in-depth поверх подписи JWT: даже если
+#                           токен утёк, 30 попыток в минуту — потолок.
+_anonymous_rl = rate_limit("anonymous", limit=10, window_seconds=60, scope="ip")
+_refresh_rl = rate_limit("refresh", limit=30, window_seconds=60, scope="ip")
 
 
 def _create_token(device_hash: str, token_type: str, ttl: timedelta, secret: str) -> str:
@@ -54,7 +63,11 @@ def _decode_refresh_token(token: str, secret: str) -> str:
     return device_hash
 
 
-@router.post("/anonymous", response_model=TokenPair)
+@router.post(
+    "/anonymous",
+    response_model=TokenPair,
+    dependencies=[Depends(_anonymous_rl)],
+)
 async def anonymous(
     body: AnonymousIn,
     session: AsyncSession = Depends(get_session),
@@ -72,7 +85,11 @@ async def anonymous(
     return TokenPair(access_token=access, refresh_token=refresh)
 
 
-@router.post("/refresh", response_model=TokenPair)
+@router.post(
+    "/refresh",
+    response_model=TokenPair,
+    dependencies=[Depends(_refresh_rl)],
+)
 async def refresh(
     body: RefreshIn,
     settings: Settings = Depends(get_settings),

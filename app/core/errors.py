@@ -17,6 +17,16 @@ class AppError(Exception):
         self.message = message or self.code
         self.detail = detail
 
+    def response_headers(self) -> dict[str, str] | None:
+        """Override to attach HTTP headers to the error response.
+
+        Returning None means no custom headers. Used by RateLimited to
+        emit the RFC 6585 `Retry-After` header. Keeping this on the base
+        class (instead of isinstance-checks in the handler) avoids the
+        handler having to know about every subclass.
+        """
+        return None
+
 
 class NotFound(AppError):
     code = "not_found"
@@ -31,6 +41,33 @@ class Unauthenticated(AppError):
 class QuotaExceeded(AppError):
     code = "quota_exceeded"
     status = 429
+
+
+class RateLimited(AppError):
+    """Thrown by the rate_limit dependency when a client exceeds its
+    per-endpoint request rate.
+
+    Distinct from QuotaExceeded on purpose: quota is a business limit
+    (how many scans per month at your tier), rate limit is a request-rate
+    limit (how many requests per second/minute from this IP or device).
+    Both can return 429, but they mean different things to the client.
+    """
+
+    code = "rate_limited"
+    status = 429
+
+    def __init__(self, retry_after: int, scope: str) -> None:
+        super().__init__(
+            message=f"Too many requests, retry after {retry_after}s",
+            retry_after=retry_after,
+            scope=scope,
+        )
+        self.retry_after = retry_after
+
+    def response_headers(self) -> dict[str, str]:
+        # RFC 6585: 429 responses SHOULD include Retry-After so the client
+        # knows when to try again. Value is seconds (integer).
+        return {"Retry-After": str(self.retry_after)}
 
 
 class InvalidAudio(AppError):
@@ -104,4 +141,8 @@ def register_error_handlers(app: FastAPI) -> None:
         if request_id:
             body["request_id"] = request_id
 
-        return JSONResponse(status_code=exc.status, content=body)
+        return JSONResponse(
+            status_code=exc.status,
+            content=body,
+            headers=exc.response_headers(),
+        )

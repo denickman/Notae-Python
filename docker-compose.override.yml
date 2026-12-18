@@ -23,3 +23,10 @@ services:
     # (pytest, psql с Mac, DBeaver и т.п.).
     ports:
       - "5433:5432"
+
+  redis:
+    # Экспортируем на 6380 по той же причине: 6379 часто занят на локалке
+    # (brew install redis). Внутри docker-сети api идёт на redis:6379.
+    # Для pytest / redis-cli с Mac используем localhost:6380.
+    ports:
+      - "6380:6379"

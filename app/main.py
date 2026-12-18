@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
+from redis.asyncio import Redis
 
 from app.api.middleware import RequestContextMiddleware
 from app.api.routers import auth, transcribe, usage, vision
@@ -26,9 +27,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         timeout=httpx.Timeout(120.0, connect=10.0),
     )
     app.state.http_client = http_client
+
+    # Redis: from_url создаёт pool, который шарится между корутинами.
+    # decode_responses=True — храним только строки/числа, не нужны bytes.
+    redis_client = Redis.from_url(settings.redis_url, decode_responses=True)
+    app.state.redis = redis_client
+
     try:
         yield
     finally:
+        await redis_client.aclose()
         await http_client.aclose()
         await engine.dispose()
 

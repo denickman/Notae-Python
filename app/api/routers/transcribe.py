@@ -1,7 +1,13 @@
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import JWTData, get_user_service, get_whisper_service, verify_jwt
+from app.api.deps import (
+    JWTData,
+    get_user_service,
+    get_whisper_service,
+    rate_limit,
+    verify_jwt,
+)
 from app.db.session import get_session
 from app.schemas.transcribe import TranscribeOut
 from app.services.user import UserService
@@ -9,8 +15,13 @@ from app.services.whisper import WhisperService
 
 router = APIRouter(prefix="/v1/transcribe", tags=["transcribe"])
 
+# 20/min/device — поверх месячной квоты в минутах. Rate limit защищает от
+# DoS (поток запросов), квота — от превышения тарифа в бизнес-смысле.
+# Ортогональные механизмы, оба нужны.
+_transcribe_rl = rate_limit("transcribe", limit=20, window_seconds=60, scope="device")
 
-@router.post("", response_model=TranscribeOut)
+
+@router.post("", response_model=TranscribeOut, dependencies=[Depends(_transcribe_rl)])
 async def transcribe(
     audio: UploadFile = File(...),
     language: str | None = Form(None),

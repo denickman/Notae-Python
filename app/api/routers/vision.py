@@ -1,7 +1,13 @@
 from fastapi import APIRouter, Depends, File, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import JWTData, get_user_service, get_vision_service, verify_jwt
+from app.api.deps import (
+    JWTData,
+    get_user_service,
+    get_vision_service,
+    rate_limit,
+    verify_jwt,
+)
 from app.db.session import get_session
 from app.schemas.vision import VisionScanOut
 from app.services.user import UserService
@@ -9,8 +15,12 @@ from app.services.vision import VisionService
 
 router = APIRouter(prefix="/v1/vision", tags=["vision"])
 
+# 20/min/device — поверх месячной квоты в сканах. Логика та же, что для
+# /transcribe: rate limit против DoS, quota против abuse бизнес-тарифа.
+_scan_rl = rate_limit("vision_scan", limit=20, window_seconds=60, scope="device")
 
-@router.post("/scan", response_model=VisionScanOut)
+
+@router.post("/scan", response_model=VisionScanOut, dependencies=[Depends(_scan_rl)])
 async def scan(
     image: UploadFile = File(...),
     session: AsyncSession = Depends(get_session),
