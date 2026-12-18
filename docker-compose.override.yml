@@ -1,0 +1,25 @@
+services:
+  api:
+    command: >
+      uvicorn app.main:app
+      --host 0.0.0.0
+      --port 8000
+      --reload
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./app:/app/app
+      - ./alembic:/app/alembic
+      - ./alembic.ini:/app/alembic.ini
+    environment:
+      DEBUG: "true"
+      LOG_FORMAT: "console"
+      LOG_LEVEL: "DEBUG"
+
+  postgres:
+    # Экспортируем на 5433, потому что 5432 занят нативным postgres пользователя
+    # (обнаружено через lsof). Внутри docker-сети api по-прежнему идёт на
+    # "postgres:5432" — это не меняется. Маппинг 5433->5432 — только для хост-доступа
+    # (pytest, psql с Mac, DBeaver и т.п.).
+    ports:
+      - "5433:5432"

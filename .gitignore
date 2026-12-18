@@ -1,0 +1,29 @@
+# Окружение
+.venv/
+.env
+.env.*
+!.env.example
+
+# Данные и временное
+*.db
+*.sqlite3
+/media/
+/uploads/
+
+# Инструменты
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+htmlcov/
+.coverage
+
+# Ключи Apple
+*.p8
+*.pem
+*.p12
+
+CLAUDE.local.md
+.idea/
+__pycache__/
+*.py[cod]
+.DS_Store

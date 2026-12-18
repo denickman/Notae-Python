@@ -1,0 +1,41 @@
+# Version control
+.git
+.gitignore
+
+# Python caches
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov
+
+# Virtual envs (we build our own inside the image)
+.venv
+venv
+env
+
+# Env / secrets — must not leak into the image layer
+.env
+.env.*
+!.env.example
+
+# IDE / OS junk
+.idea
+.vscode
+.DS_Store
+
+# Project docs that aren't needed at runtime
+README.md
+CLAUDE.md
+CLAUDE.local.md
+
+# Tests (not needed in the runtime image)
+tests
+
+# Docker files themselves (avoid recursive copy noise)
+Dockerfile
+.dockerignore
+docker-compose*.yml
