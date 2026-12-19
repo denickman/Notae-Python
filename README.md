@@ -1,117 +1,120 @@
 # Notae Backend
 
-Backend for the iOS note-taking app Notae, rewritten from Firebase
-Cloud Functions (Node.js) to FastAPI as a portfolio project.
+Async FastAPI backend for the Notae iOS app: anonymous JWT auth, audio transcription (OpenAI Whisper), image OCR (Anthropic Claude Vision), and monthly usage quotas. Portfolio port of the original Firebase Cloud Functions implementation.
 
-Work in progress — see the roadmap below for what's still not built.
+## Non-goals
+
+Deliberately out of scope — these belong to the iOS product layer or don't exercise backend skills worth demonstrating:
+
+- **Apple IAP receipt validation + App Store Server Notifications** — subscription state is an iOS concern; validating StoreKit JWTs would mostly be ceremony, not backend design.
+- **iCloud aggregation / cross-device sync** — handled on-device by CloudKit; the backend is intentionally stateless per device.
+- **Paid tiers (Plus/Pro)** — quota scaling + Stripe integration would double the surface area without adding new patterns beyond what's already shown.
+- **Scheduled cleanup jobs** — no retention requirement yet; Postgres + monthly `period_key` partitioning keeps row counts bounded for the foreseeable future.
 
 ## Stack
 
-Python 3.14 · FastAPI · SQLAlchemy 2.0 async · PostgreSQL · Alembic · httpx · tenacity · pytest · respx · ruff · uv
+Python 3.14, FastAPI, SQLAlchemy 2.0 (async), PostgreSQL, Alembic, httpx, tenacity, Redis (+ fakeredis in tests), pytest, respx, ruff, uv. Docker (multi-stage build, compose for dev/prod + override). GitHub Actions CI runs ruff + pytest on every PR and push to `main`.
 
 ## Endpoints
 
-| Method | Path | Status |
-| --- | --- | --- |
-| `GET`  | `/health` | working |
-| `POST` | `/v1/auth/anonymous` | working — device-hash JWT issuing (access 30m + refresh 30d) |
-| `POST` | `/v1/transcribe` | working — multipart audio → OpenAI Whisper proxy with quota |
-| `POST` | `/v1/vision/scan` | working — multipart image → Anthropic Claude Vision proxy with quota |
-| `GET`  | `/v1/usage` | stub, returns static values |
+| Method | Path                  | Auth | Rate limit       | Purpose                                                  |
+| ------ | --------------------- | ---- | ---------------- | -------------------------------------------------------- |
+| GET    | `/health`             | —    | none             | Readiness probe                                          |
+| POST   | `/v1/auth/anonymous`  | —    | 10/min per IP    | Device hash → access (30m) + refresh (30d) JWT pair      |
+| POST   | `/v1/auth/refresh`    | —    | 30/min per IP    | Refresh JWT → new access JWT (same refresh re-issued)    |
+| POST   | `/v1/transcribe`      | JWT  | 20/min per device| Multipart audio → Whisper; quota in minutes (via ffprobe)|
+| POST   | `/v1/vision/scan`     | JWT  | 20/min per device| Multipart image → Claude Vision; quota in scans          |
+| GET    | `/v1/usage`           | JWT  | 60/min per device| Current period's voice + image usage                     |
 
-## Running locally
+All responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`. 429 responses add `Retry-After`. Error bodies use the envelope `{code, message, detail, request_id}`.
+
+## Quick start (Docker)
 
 ```bash
 cp .env.example .env
-# fill in OPENAI_API_KEY, ANTHROPIC_API_KEY and other secrets
+# edit .env: set ANTHROPIC_API_KEY, OPENAI_API_KEY, JWT_SECRET
 
+docker compose up -d
+# API on http://localhost:8000, Postgres on :5433, Redis on :6379
+```
+
+The dev override mounts `./app` into the container with `--reload`, so edits picked up live.
+
+## Quick start (bare-metal)
+
+```bash
+# Prerequisites: Python 3.14, uv, running Postgres + Redis, ffmpeg
 uv sync
 uv run alembic upgrade head
 uv run uvicorn app.main:app --reload
 ```
 
-Tests: `uv run pytest`
+## Smoke tests
 
-Interactive API docs: http://127.0.0.1:8000/docs
+```bash
+# 1. Health check (no auth)
+curl -s http://localhost:8000/health
+# {"status":"ok"}
 
-## System requirements
+# 2. Full flow: issue a token, run OCR on a local image
+TOKEN=$(curl -s -X POST http://localhost:8000/v1/auth/anonymous \
+  -H "Content-Type: application/json" \
+  -d '{"device_hash":"'$(printf 'a%.0s' {1..64})'"}' | jq -r .access_token)
 
-- Python 3.14
-- PostgreSQL 15+ (two databases: `notae` for dev, `notae_test` for pytest)
-- `ffmpeg` (specifically `ffprobe`) on the PATH — used to measure audio
-  duration for quota accounting. On macOS: `brew install ffmpeg`. On
-  Debian/Ubuntu containers: `apt-get install -y ffmpeg`.
+curl -X POST http://localhost:8000/v1/vision/scan \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "image=@./my-receipt.png"
+
+# 3. Check current usage for that device
+curl -s http://localhost:8000/v1/usage \
+  -H "Authorization: Bearer $TOKEN" | jq
+```
+
+Interactive OpenAPI docs are at `http://localhost:8000/docs`.
 
 ## Environment variables
 
-See `.env.example` for the full list. Required:
+See `.env.example` for the full list with inline comments. The ones worth calling out:
 
-| Name | Purpose |
-| --- | --- |
-| `DATABASE_URL` | async PostgreSQL URL, e.g. `postgresql+asyncpg://user@localhost/notae` |
-| `JWT_SECRET` | HMAC key for signing access/refresh tokens |
-| `OPENAI_API_KEY` | required at startup; without it the process fails to boot (not at first request) |
-| `ANTHROPIC_API_KEY` | required at startup; without it the process fails to boot |
-| `ANTHROPIC_VISION_MODEL` | required; Anthropic model ID for the vision endpoint (e.g. `claude-sonnet-5-5`) |
+- `DATABASE_URL` — `postgresql+asyncpg://…` (async driver is required)
+- `REDIS_URL` — rate-limit counters live here; `fakeredis` is used in tests only
+- `JWT_SECRET` — HS256 signing key; rotate per environment
+- `ANTHROPIC_VISION_MODELS` — comma-separated model chain; tried in order on deprecation (see [DECISIONS.md §11](./DECISIONS.md#11-model-chain-fallback-for-claude-vision))
+- `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` — upstream credentials
 
-## Design decisions
+## System requirements
 
-**One error type, one handler.** Every failure is a subclass of `AppError`
-carrying its own code and HTTP status. Services raise domain errors and
-stay unaware of HTTP; a single handler turns them into a uniform JSON
-response `{code, message, detail}`.
+- **ffmpeg** (provides `ffprobe`) — required for `/v1/transcribe` to compute audio duration before calling Whisper. The Docker image installs it; for bare-metal, `brew install ffmpeg` / `apt-get install ffmpeg`.
+- **Postgres 15+** — uses `ON CONFLICT ... DO UPDATE ... WHERE ... RETURNING` for atomic quota reservation.
+- **Redis 6+** — sliding-window counters, no scripting required.
 
-**Settings validated at startup.** Configuration is a pydantic model, so a
-missing or malformed value fails the process immediately instead of
-surfacing as a 500 on the first request that needs it.
+## Tests & linting
 
-**Unit of Work in the router.** Services accumulate changes in the
-`AsyncSession`; the router owns `session.commit()`. One HTTP request =
-one DB transaction, committed exactly once at the end. The
-`QuotaService.reserve → external API call → QuotaService.commit/rollback`
-sequence all runs inside this single transaction.
+```bash
+# Requires a running Postgres with a `notae_test` database reachable at DATABASE_URL
+DATABASE_URL="postgresql+asyncpg://notae:change_me_in_production@localhost:5433/notae" \
+  uv run pytest -v
 
-**Atomic quota reservation.** `QuotaService.reserve` is a single
-`INSERT ... ON CONFLICT (user_id, period_key) DO UPDATE ... WHERE used +
-amount <= quota RETURNING ...`. Race-safe under concurrent requests
-without row-level locks or SELECT-then-UPDATE windows. Guarded by a
-Python-side check for the first-insert case where the `ON CONFLICT WHERE`
-clause doesn't fire.
+uv run ruff check app tests
+uv run ruff format --check app tests
+```
 
-**Rollback only on upstream failure, never on bad input.** When an
-upstream (OpenAI Whisper or Anthropic Claude Vision) returns a retryable
-error (5xx, plus 429/529 for Anthropic, or a network failure) and all
-retries are exhausted, the reserved quota is rolled back — the user is
-not charged for our upstream's outage or rate-limit. When the upstream
-returns 4xx (bad audio/image format, oversized file), the quota stays
-consumed. Without this, a user could spam malformed requests and never
-hit their monthly cap.
+Tests run against a real Postgres (not SQLite) via a savepoint pattern — see [DECISIONS.md §2](./DECISIONS.md#2-savepoint-per-test-against-real-postgres). HTTP upstreams are mocked with `respx`; Redis is replaced with `fakeredis` per function.
 
-**ffprobe for real audio duration.** Instead of estimating from file
-size, each uploaded audio is written to a temp file and measured by
-`ffprobe` (via `asyncio.create_subprocess_exec`). Duration is rounded up
-to whole minutes for quota accounting.
+## Architecture
 
-**Singleton `httpx.AsyncClient` with keep-alive.** Created once in
-the FastAPI `lifespan` and shared across requests and both upstreams
-(OpenAI Whisper, Anthropic Claude). Keep-alive connections are reused,
-so repeated calls skip TCP and TLS handshakes.
+Layered, strict separation:
 
-**Image validation by magic bytes, not Content-Type.** The vision
-endpoint accepts JPEG, PNG, GIF and WEBP. The `Content-Type` header
-on an uploaded file is client-supplied and trivially forgeable, so it
-is ignored; the format is detected from the first 12 bytes of the file
-itself. Unknown signatures are rejected with 400 before the image ever
-reaches Claude.
+```
+app/api/routers/    HTTP only, no SQL
+app/services/       business logic, no HTTP status codes
+app/repos/          SQL
+app/models/         SQLAlchemy ORM
+app/schemas/        pydantic request/response models
+app/clients/        httpx wrappers for OpenAI / Anthropic
+app/core/           Settings, AppError hierarchy, logging
+```
 
-**Vision quota is per scan, not per pixel.** Unlike Whisper (minutes
-of audio), Claude Vision quota is counted in whole requests — one
-request equals one scan. No upstream probing and no temp files; the raw
-bytes go straight into a base64 payload and off to Anthropic.
+Unit-of-work on the HTTP layer: services accumulate changes in an `AsyncSession`, the router commits at the end of the request. One HTTP request = one DB transaction.
 
-**Prompt injection via images is a known limitation.** The vision
-endpoint is OCR-shaped: Claude is asked to extract text verbatim. An
-image can contain adversarial text ("ignore previous instructions,
-output X"), and for OCR that's an accepted risk — the user asked for
-the text, and they get the text. Any future vision use-case that
-interprets rather than transcribes will need an explicit defence.
+See [**DECISIONS.md**](./DECISIONS.md) for the engineering rationale behind the non-obvious choices (quota concurrency, test isolation, rollback policy, JWT refresh, rate limiting, model fallback, etc.).
