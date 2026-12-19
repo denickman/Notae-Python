@@ -62,13 +62,13 @@ class VisionService:
         http_client: httpx.AsyncClient,
         api_key: str,
         api_version: str,
-        model: str,
+        models: list[str],
         quota: QuotaService,
     ) -> None:
         self.http_client = http_client
         self.api_key = api_key
         self.api_version = api_version
-        self.model = model
+        self.models = models
         self.quota = quota
 
     async def scan(
@@ -84,7 +84,8 @@ class VisionService:
           1. Валидация размера + magic bytes → media_type.
           2. quota.reserve(user_id, "claude", 1) — атомарный резерв
              (QuotaExceeded при переполнении).
-          3. anthropic_claude.scan_image() — с ретраями под капотом.
+          3. anthropic_claude.scan_image() — с цепочкой моделей и
+             ретраями под капотом (fallback на deprecated-моделях).
           4. Успех → quota.commit(); VisionFailed → rollback; InvalidImage
              пробрасываем без rollback.
 
@@ -115,7 +116,7 @@ class VisionService:
                 http_client=self.http_client,
                 api_key=self.api_key,
                 api_version=self.api_version,
-                model=self.model,
+                models=self.models,
                 image_bytes=image_bytes,
                 media_type=media_type,
             )

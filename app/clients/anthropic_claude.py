@@ -1,10 +1,15 @@
 """
 Thin async client around Anthropic's Claude Messages API for image → text.
 
-Exposes a single public function `scan_image()` that takes image bytes and
-returns the extracted text. All upstream failures are translated into
-AppError subclasses (InvalidImage / VisionFailed) so the service layer
-never sees raw httpx exceptions.
+Exposes a single public function `scan_image()` that accepts a chain of
+candidate model IDs and returns the extracted text. On HTTP 404 with
+error.type == "not_found_error" (the model is deprecated or unavailable),
+the client transparently falls back to the next model in the chain
+without retrying — retrying a deprecated model is pointless. Other
+upstream failures (429/5xx/529, network) retry on the SAME model via
+tenacity. All exceptions are translated into AppError subclasses
+(InvalidImage / VisionFailed) so the service layer never sees raw httpx
+or internal tenacity exceptions.
 """
 
 import base64
@@ -28,7 +33,7 @@ ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
 # dense A4 page of OCR output with headroom.
 _MAX_TOKENS = 4096
 
-# Statuses that are safe to retry: rate limit (429), server errors (5xx),
+# Statuses safe to retry: rate limit (429), server errors (5xx),
 # and Anthropic's own overloaded signal (529).
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504, 529})
 
@@ -43,19 +48,52 @@ _OCR_PROMPT = (
 
 class _ClaudeRetryableError(Exception):
     """
-    Raised internally when Anthropic returns a retryable status code
-    (429, 5xx, 529).
-
-    Private to this module (leading underscore): tenacity matches on this
-    exception type to decide when to retry. Callers outside this module
-    never see it — `scan_image()` translates it into VisionFailed after
-    retries are exhausted.
+    Raised internally on retryable upstream statuses (429, 5xx, 529).
+    Tenacity matches on this type to decide when to retry. Callers never
+    see it — `scan_image()` translates it into VisionFailed after
+    retries are exhausted on the current model.
     """
 
     def __init__(self, status_code: int, body: str) -> None:
         super().__init__(f"Claude HTTP {status_code}: {body[:200]}")
         self.status_code = status_code
         self.body = body
+
+
+class _ModelNotFoundError(Exception):
+    """
+    Raised internally on HTTP 404 with error.type == "not_found_error" —
+    Anthropic's documented signal that the requested model does not exist
+    or is unavailable (deprecation, region, account tier). NOT listed in
+    the tenacity retry set: retrying a deprecated model is pointless. The
+    outer loop in `scan_image()` catches this and advances to the next
+    model in the chain.
+    """
+
+    def __init__(self, model: str, body: str) -> None:
+        super().__init__(f"Claude model '{model}' not found: {body[:200]}")
+        self.model = model
+        self.body = body
+
+
+def _is_not_found_error_body(response: httpx.Response) -> bool:
+    """
+    Check whether a 404 response is Anthropic's model-not-found signal
+    (`error.type == "not_found_error"`) versus any other 404. A body that
+    is not valid JSON, or does not have the expected shape, is treated as
+    NOT a model-not-found error — the safer default is InvalidImage
+    instead of churning through the whole chain for the wrong reason.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return False
+    return error.get("type") == "not_found_error"
 
 
 @retry(
@@ -81,15 +119,18 @@ async def _send_request(
     media_type: str,
 ) -> str:
     """
-    Один POST в Anthropic Messages API. Возвращает извлечённый текст.
+    Один POST в Anthropic Messages API для конкретной модели.
+    Возвращает извлечённый текст.
 
     Raises:
         _ClaudeRetryableError: 429/5xx/529 — транзиентная ошибка, tenacity
-            обёртка в scan_image() увидит это исключение и повторит вызов.
-        InvalidImage: 4xx от Anthropic — запрос/картинка не прошли валидацию
-            на их стороне, повтор не поможет.
-        VisionFailed: 2xx, но тело ответа непарсимое или структура
-            неожиданная — апстрим-баг.
+            обёртка увидит исключение и повторит вызов НА ТОЙ ЖЕ модели.
+        _ModelNotFoundError: 404 с error.type == "not_found_error" —
+            модель задеприкейчена/недоступна. НЕ ретраится. Внешний цикл
+            в scan_image() ловит и переходит на следующую модель.
+        InvalidImage: любой другой 4xx (включая 404 с иным error.type) —
+            клиентская ошибка, повтор не поможет, фолбэк бессмыслен.
+        VisionFailed: 2xx, но тело непарсимое или структура неожиданная.
     """
     image_b64 = base64.standard_b64encode(image_bytes).decode("ascii")
 
@@ -128,19 +169,26 @@ async def _send_request(
     )
 
     # Логируем пару (наш request_id из ContextVar автоматически) ↔ upstream
-    # request_id Anthropic'а. Если они пришлют алерт по их id — за секунды
-    # находим свой запрос. Пишем каждую попытку, включая retry — виден
-    # паттерн ретраев.
+    # request_id Anthropic'а. Поле model — чтобы в логах было видно, какая
+    # именно модель отработала (важно в цепочке фолбэков). Пишем каждую
+    # попытку, включая tenacity-retry — виден паттерн ретраев.
     logger.info(
         "anthropic_upstream_call",
         extra={
             "upstream_request_id": response.headers.get("request-id"),
             "upstream_status": response.status_code,
+            "model": model,
         },
     )
 
     if response.status_code in _RETRYABLE_STATUSES:
         raise _ClaudeRetryableError(response.status_code, response.text)
+
+    # 404 имеет два подслучая. error.type="not_found_error" — модель мертва,
+    # повод фолбэкаться на следующую. Любой другой 404 — bad request
+    # (неверный endpoint, несуществующий ресурс), идёт как обычный 4xx.
+    if response.status_code == 404 and _is_not_found_error_body(response):
+        raise _ModelNotFoundError(model, response.text)
 
     if response.status_code >= 400:
         raise InvalidImage(
@@ -186,42 +234,98 @@ async def scan_image(
     http_client: httpx.AsyncClient,
     api_key: str,
     api_version: str,
-    model: str,
+    models: list[str],
     image_bytes: bytes,
     media_type: str,
 ) -> str:
     """
-    Публичная точка входа. Извлекает текст из картинки через Anthropic Claude
-    Vision и возвращает его как markdown-строку.
+    Публичная точка входа. Извлекает текст из картинки через Anthropic
+    Claude Vision, возвращает его как markdown-строку.
 
-    Делает до 3 попыток с экспоненциальным backoff (1с, 2с) на транзиентных
-    ошибках: 429/5xx/529 от Anthropic и сетевые сбои (connect/read timeout,
-    протокольный обрыв). 4xx не ретраится — апстрим сказал "твой запрос
-    кривой", повтор не починит.
+    Пробует модели из `models` по очереди. На каждой — до 3 попыток с
+    экспоненциальным backoff (1с, 2с) на транзиентных ошибках (429/5xx/529,
+    сетевые сбои). Если модель вернула 404 c error.type="not_found_error"
+    (задеприкейчена), сразу переходит на следующую модель без ретраев.
 
-    Все исключения httpx и _ClaudeRetryableError наружу не выпускаем:
-    транслируем в наши AppError-типы.
+    Все внутренние исключения (httpx, _ClaudeRetryableError,
+    _ModelNotFoundError) наружу не выпускаем: транслируем в AppError.
+
+    Args:
+        models: non-empty ordered chain of Anthropic model IDs; the first
+            is preferred. Settings validator guarantees non-emptiness, но
+            держим runtime-проверку для вызовов в обход DI (тесты).
 
     Raises:
-        InvalidImage: Anthropic ответил 4xx. Квоту НЕ откатываем — слот потрачен.
-        VisionFailed: 429/5xx/529 или сетевой сбой пережили все ретраи, либо
-            непарсимый 2xx. Квоту ОТКАТЫВАЕМ.
+        ValueError: `models` пустой — программная ошибка.
+        InvalidImage: Anthropic ответил 4xx (кроме 404 not_found_error).
+            Квоту НЕ откатываем — слот потрачен.
+        VisionFailed: (a) вся цепочка вернула 404 not_found_error; (b)
+            429/5xx/529/сетевой сбой пережили ретраи на одной из моделей;
+            (c) непарсимый 2xx. Квоту ОТКАТЫВАЕМ.
     """
-    try:
-        return await _send_request(
-            http_client=http_client,
-            api_key=api_key,
-            api_version=api_version,
-            model=model,
-            image_bytes=image_bytes,
-            media_type=media_type,
+    if not models:
+        raise ValueError("scan_image(): models list must not be empty")
+
+    models_tried: list[str] = []
+
+    for index, model in enumerate(models):
+        models_tried.append(model)
+        try:
+            text = await _send_request(
+                http_client=http_client,
+                api_key=api_key,
+                api_version=api_version,
+                model=model,
+                image_bytes=image_bytes,
+                media_type=media_type,
+            )
+        except _ModelNotFoundError:
+            next_model = models[index + 1] if index + 1 < len(models) else None
+            if next_model is not None:
+                # Warning (не info) — это сигнал "пора чистить голову цепочки".
+                # fallback_reason оставляет место для будущих триггеров
+                # (например, header-баннера про deprecation) без переписывания
+                # парсера алертов — сейчас значение одно: "not_found_error".
+                logger.warning(
+                    "anthropic_model_fallback",
+                    extra={
+                        "from_model": model,
+                        "to_model": next_model,
+                        "fallback_reason": "not_found_error",
+                    },
+                )
+                continue
+            # Цепочка исчерпана — все модели вернули 404 not_found_error.
+            # reason="all_models_not_found" — семантика ("цепочка исчерпана")
+            # важнее голого статус-кода для post-mortem.
+            raise VisionFailed(
+                "All Claude Vision models in the chain returned 404 "
+                "not_found_error. Check Anthropic model availability.",
+                reason="all_models_not_found",
+                models_tried=models_tried,
+            ) from None
+        except _ClaudeRetryableError as e:
+            raise VisionFailed(
+                f"Claude Vision upstream failed after retries: HTTP {e.status_code}",
+                upstream_status=e.status_code,
+                model=model,
+            ) from e
+        except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as e:
+            raise VisionFailed(
+                f"Could not reach Claude Vision: {type(e).__name__}",
+                model=model,
+            ) from e
+
+        logger.info(
+            "anthropic_vision_success",
+            extra={"final_model": model, "models_tried": models_tried},
         )
-    except _ClaudeRetryableError as e:
-        raise VisionFailed(
-            f"Claude Vision upstream failed after retries: HTTP {e.status_code}",
-            upstream_status=e.status_code,
-        ) from e
-    except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as e:
-        raise VisionFailed(
-            f"Could not reach Claude Vision: {type(e).__name__}",
-        ) from e
+        return text
+
+    # Unreachable: цикл выше либо возвращает text, либо кидает.
+    # Explicit terminator for mypy/ruff.
+    raise VisionFailed(
+        "scan_image() exited loop without a result — internal bug",
+        reason="internal_loop_exit",
+        models_tried=models_tried,
+    )

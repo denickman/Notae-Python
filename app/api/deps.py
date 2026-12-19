@@ -186,6 +186,6 @@ async def get_vision_service(
         http_client=http_client,
         api_key=settings.anthropic_api_key,
         api_version=settings.anthropic_api_version,
-        model=settings.anthropic_vision_model,
+        models=settings.anthropic_vision_models,
         quota=quota,
     )
